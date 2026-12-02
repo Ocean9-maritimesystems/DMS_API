@@ -49,8 +49,66 @@ public class ManualService : IManualService
         ["underreview"] = "PendingMyReview", ["PendingMyReview"] = "PendingMyReview",
     };
 
+    /// <summary>
+    /// Filters by the manual's status for everyone (not only the user's own work): released manuals, and manuals waiting
+    /// for approval at any step (between Draft and Released).
+    /// </summary>
+    private static readonly Dictionary<string, string> StatusModes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["released"] = "Released", ["ReleasedManuals"] = "Released",
+        ["inapproval"] = "PendingApproval", ["PendingApprovalAll"] = "PendingApproval",
+    };
+
+    /// <summary>
+    /// The manuals (of the tree, so not deleted) that match a status filter: Released = the manual or the version the tree
+    /// shows is released; PendingApproval = the manual is at an approval step (after Draft, before Released).
+    /// Returns the tree rows and the IDs that match.
+    /// </summary>
+    private async Task<(List<Manual_TreeviewEntity> Rows, HashSet<long> Matches)> StatusMatchesAsync(string userID, string statusMode)
+    {
+        var rows = (await _queries.GetDmManualTreeviewFilteredAsync(userID, "All")).Select(r => r.ToTreeRow()).ToList();
+        var manuals = _dbContext.DmManuals.AsNoTracking();
+        manuals = statusMode == "Released"
+            ? manuals.Where(m => m.DmStatusId >= DMStatusConstant.STATUS_RELEASE)
+            : manuals.Where(m => m.DmStatusId > DMStatusConstant.STATUS_DRAFT && m.DmStatusId < DMStatusConstant.STATUS_RELEASE);
+        var ids = (await manuals.Select(m => m.DM_ManualID).ToListAsync()).ToHashSet();
+        if (statusMode == "Released")
+            foreach (var r in rows.Where(r => r.DM_StatusID >= DMStatusConstant.STATUS_RELEASE)) ids.Add(r.DM_ManualID);
+        ids.IntersectWith(rows.Select(r => r.DM_ManualID));
+        return (rows, ids);
+    }
+
+    /// <summary>Released manuals and manuals waiting for approval (any step), for the filter buttons of the Manuals page.</summary>
+    public async Task<(int Released, int PendingApproval)> GetManualStatusCountsAsync(string userID)
+    {
+        var (_, released) = await StatusMatchesAsync(userID, "Released");
+        var (_, pending) = await StatusMatchesAsync(userID, "PendingApproval");
+        return (released.Count, pending.Count);
+    }
+
     public async Task<List<Manual_TreeviewDto>> GetTreeViewManualListAsync(string userID, string? calledMode)
     {
+        if (!string.IsNullOrWhiteSpace(calledMode) && StatusModes.TryGetValue(calledMode.Trim(), out var statusMode))
+        {
+            var (statusRows, matches) = await StatusMatchesAsync(userID, statusMode);
+            // The matches, and their parents up to the top (shown, not selectable), like the other filters.
+            var byId = statusRows.GroupBy(r => r.DM_ManualID).ToDictionary(g => g.Key, g => g.First());
+            var wanted = new Dictionary<long, bool>();
+            foreach (var id in matches)
+            {
+                wanted[id] = true;
+                var seen = new HashSet<long> { id };
+                var at = byId[id];
+                while (at.ParentID != -1 && byId.TryGetValue(at.ParentID, out var parent) && seen.Add(parent.DM_ManualID))
+                {
+                    wanted.TryAdd(parent.DM_ManualID, false);
+                    at = parent;
+                }
+            }
+            return BuildTree(statusRows.Where(r => wanted.ContainsKey(r.DM_ManualID)).GroupBy(r => r.DM_ManualID).Select(g => g.First())
+                                 .Select(r => (r, wanted[r.DM_ManualID])), keepOrphans: true);
+        }
+
         if (string.IsNullOrWhiteSpace(calledMode) || !TreeModes.TryGetValue(calledMode.Trim(), out var mode))
             return await GetTreeViewManualListAsync(userID);
 

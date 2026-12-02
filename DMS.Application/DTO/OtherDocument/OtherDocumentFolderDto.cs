@@ -12,13 +12,24 @@ public class FolderItem
     /// <summary>The Other Documents filed in this folder.</summary>
     public int FileCount { get; set; }
     public bool CanEdit { get; set; }
+
+    /// <summary>
+    /// The office roles that may open and manage this folder: its own roles, else those of the nearest parent folder
+    /// that has roles. Empty = every office role. Administrators see every folder.
+    /// </summary>
+    public List<string> Roles { get; set; } = new();
+
+    /// <summary>The roles set on this folder itself (OtherDocument_FolderRole); empty = it follows its parent.</summary>
+    public List<string> OwnRoles { get; set; } = new();
 }
 
     /// <summary>
     /// A folder to add or change. VesselId (new top-level folder only): a vessel = that vessel's folder; -1 = every vessel
     /// (administrators); none = office only. A sub-folder belongs to the same vessel as its parent.
+    /// Roles (administrators only): the office roles that may open and manage the folder; empty = it follows its parent
+    /// (every role for a top-level folder); null = left as it is.
     /// </summary>
-    public sealed record SaveFolder(long? ParentId, string Name, int? VesselId);
+    public sealed record SaveFolder(long? ParentId, string Name, int? VesselId, List<string>? Roles = null);
 
     /// <summary>An Other Document as shown in a folder (OtherDocumentMaster.OtherDocument_FolderID).</summary>
     public class FolderDocument

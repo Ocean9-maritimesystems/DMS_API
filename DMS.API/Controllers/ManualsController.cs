@@ -74,7 +74,17 @@ public class ManualsController : DmsControllerBase
         _logger.LogInformation("Get User Manual count");
         var manualCount = await _service.GetUserManualCountAsync(CurrentUserId);
 
-        return Ok(manualCount);
+        // The user's counts as before, plus releasedCnt and pendingApprovalCnt (every manual, not only the user's).
+        var result = System.Text.Json.JsonSerializer.SerializeToNode(manualCount,
+                         new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)) as System.Text.Json.Nodes.JsonObject
+                     ?? new System.Text.Json.Nodes.JsonObject();
+        var (released, pendingApproval) = await _service.GetManualStatusCountsAsync(CurrentUserId);
+        result["releasedCnt"] = released;
+        result["pendingApprovalCnt"] = pendingApproval;
+        // Awaiting vessel acknowledgement, as the dashboard counts it.
+        var dashboardCount = await _service.GetDashboardManualCountsAsync(CurrentUserId);
+        result["vslToAckCnt"] = dashboardCount?.ToAckCnt ?? 0;
+        return Ok(result);
     }
 
     // User specific Manual List

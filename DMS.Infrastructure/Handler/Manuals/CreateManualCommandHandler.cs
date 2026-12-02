@@ -219,6 +219,22 @@ namespace DMS.Data.EF.Handler
             dmManualVersion.IsActive = 1;
             dmManualVersion.IsDisabled = 0;
 
+            // Version history: who made version 1.0 and when; when it is published straight away, who published it
+            // (and released it, when no approval is needed). Before, only "Created by" was filled in.
+            var now = DateTime.UtcNow;
+            if (string.IsNullOrWhiteSpace(dmManualVersion.CreatedBy)) dmManualVersion.CreatedBy = request.Manual.CreatedBy;
+            dmManualVersion.CreatedDate = now;
+            if (request.Manual.IsToPublish)
+            {
+                dmManualVersion.PublishedBy = request.Manual.CreatedBy;
+                dmManualVersion.PublishedDate = now;
+                if (nextDM_StatusID == DMStatusConstant.STATUS_RELEASE)
+                {
+                    dmManualVersion.ReleasedBy = request.Manual.CreatedBy;
+                    dmManualVersion.ReleasedDate = now;
+                }
+            }
+
             _dbContext.DmManualVersions.Add(dmManualVersion);
 
             await _dbContext.SaveChangesAsync(cancellationToken);

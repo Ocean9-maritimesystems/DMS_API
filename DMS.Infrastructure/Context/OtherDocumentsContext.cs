@@ -18,6 +18,9 @@ public partial class OtherDocumentsContext : DbContext
 
     public virtual DbSet<OtherDocument_Folder> OtherDocument_Folder { get; set; } = null!;
 
+    /// <summary>The office roles a folder is given to (Database\038_OtherDocument_FolderRole.sql).</summary>
+    public virtual DbSet<OtherDocument_FolderRole> OtherDocument_FolderRole { get; set; } = null!;
+
     public virtual DbSet<OtherDocument_Blob> OtherDocument_Blob { get; set; } = null!;
 
     public virtual DbSet<OtherDocument_Type> OtherDocument_Type { get; set; } = null!;
@@ -63,6 +66,12 @@ public partial class OtherDocumentsContext : DbContext
         {
             entity.HasKey(e => e.OtherDocument_FolderID).HasName("PK_OtherDocument_Folder");
             entity.Property(e => e.OtherDocument_FolderID).ValueGeneratedNever();
+        });
+
+        modelBuilder.Entity<OtherDocument_FolderRole>(entity =>
+        {
+            entity.HasKey(e => e.OtherDocument_FolderRoleID).HasName("PK_OtherDocument_FolderRole");
+            entity.Property(e => e.OtherDocument_FolderRoleID).ValueGeneratedNever();
         });
 
         modelBuilder.Entity<OtherDocument_Blob>(entity =>

@@ -183,7 +183,13 @@ public class OtherDocumentService : IOtherDocumentService
     //   VesselID -1  - every vessel; made by an administrator; synced down to every vessel.
     //   VesselID > 0 - one vessel's folders, made at the office or on board; synced both ways.
     //   VesselID -2  - office only; never sent to a vessel.
-    // A sub-folder belongs to the same vessel as its parent. Every office user sees every folder.
+    // A sub-folder belongs to the same vessel as its parent.
+    //
+    // Folders by office role (OtherDocument_FolderRole): a folder given to one or more roles is seen and managed only by
+    // users of those roles (and administrators). A folder without roles of its own follows its parent; a top-level folder
+    // without roles is open to every role, as before. A folder an administrator adds is open to the roles they choose; a
+    // top-level folder another user adds is given to that user's role. Documents in a folder the user cannot see are
+    // left out of the lists too.
 
     private sealed class FolderRow : FolderItem
     {
@@ -201,23 +207,119 @@ public class OtherDocumentService : IOtherDocumentService
     private static T Rights<T>(T f, OfficeUser user) where T : FolderItem
     {
         if (f is FolderRow row)
-            row.CanEdit = IsAdmin(user) || row.VesselID > 0 || (row.Origin == SqlDb.Office && row.CreatedBy == user.UserId);
+            row.CanEdit = IsAdmin(user)
+                || (row.Roles.Count > 0 && CanSee(row, user))   // a folder given to the user's role
+                || row.VesselID > 0 || (row.Origin == SqlDb.Office && row.CreatedBy == user.UserId);
         return f;
     }
 
+    /// <summary>Whether the user may open the folder: an administrator, a folder open to every role, or one given to the user's role.</summary>
+    private static bool CanSee(FolderItem f, OfficeUser user) =>
+        IsAdmin(user) || f.Roles.Count == 0
+        || (!string.IsNullOrWhiteSpace(user.Role) && f.Roles.Contains(user.Role.Trim(), StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>A folder the user may open (null when it does not exist, is deleted or is not for the user's role).</summary>
     private async Task<FolderRow?> FolderAsync(long id, OfficeUser user)
     {
         var f = (await LoadFolderRowsAsync()).FirstOrDefault(x => x.OtherDocument_FolderID == id);
-        return f == null ? null : Rights(f, user);
+        return f == null || !CanSee(f, user) ? null : Rights(f, user);
+    }
+
+    /// <summary>The folders (not deleted) the user may not open: their documents are left out of the lists.</summary>
+    private async Task<HashSet<long>> HiddenFolderIdsAsync(OfficeUser user) =>
+        IsAdmin(user) ? new HashSet<long>()
+            : (await LoadFolderRowsAsync()).Where(f => !CanSee(f, user)).Select(f => f.OtherDocument_FolderID).ToHashSet();
+
+    /// <summary>
+    /// Whether the user may change a document filed in this folder (move it out, delete it): no folder, a deleted folder,
+    /// or a folder the user can open and manage.
+    /// </summary>
+    private async Task<bool> MayChangeDocumentsInAsync(long? folderId, OfficeUser user)
+    {
+        if (folderId == null) return true;
+        var f = (await LoadFolderRowsAsync()).FirstOrDefault(x => x.OtherDocument_FolderID == folderId.Value);
+        return f == null || (CanSee(f, user) && Rights(f, user).CanEdit);
     }
 
     public async Task<List<FolderItem>> GetFolderTreeAsync(OfficeUser user)
     {
         var rows = await LoadFolderRowsAsync();
         return rows
+            .Where(f => CanSee(f, user))
             .OrderBy(f => f.VesselID == SqlDb.AllVessels ? 0 : f.VesselID > 0 ? 1 : 2)   // every vessel, a vessel, office only
             .ThenBy(f => f.SortOrder).ThenBy(f => f.FolderName)
             .Select(f => Rights(f, user)).Cast<FolderItem>().ToList();
+    }
+
+    /// <summary>Whether OtherDocument_FolderRole is there (Database\038_OtherDocument_FolderRole.sql); without it every folder is open to every role.</summary>
+    private async Task<bool> FolderRolesInstalledAsync() =>
+        await _dbContext.Database
+            .SqlQueryRaw<int>("SELECT CASE WHEN OBJECT_ID(N'dbo.OtherDocument_FolderRole', N'U') IS NULL THEN 0 ELSE 1 END AS [Value]")
+            .SingleAsync() == 1;
+
+    /// <summary>Each folder's own roles (active rows only).</summary>
+    private async Task<Dictionary<long, List<string>>> FolderRolesAsync()
+    {
+        if (!await FolderRolesInstalledAsync()) return new Dictionary<long, List<string>>();
+        return (await _dbContext.OtherDocument_FolderRole.AsNoTracking()
+                .Where(r => (r.IsDisabled ?? 0) == 0)
+                .Select(r => new { r.OtherDocument_FolderID, r.UserRole })
+                .ToListAsync())
+            .Where(r => !string.IsNullOrWhiteSpace(r.UserRole))
+            .GroupBy(r => r.OtherDocument_FolderID)
+            .ToDictionary(g => g.Key, g => g.Select(r => r.UserRole.Trim()).Distinct(StringComparer.OrdinalIgnoreCase)
+                                            .OrderBy(r => r, StringComparer.OrdinalIgnoreCase).ToList());
+    }
+
+    /// <summary>
+    /// Sets a folder's own roles: rows no longer wanted are switched off (IsDisabled = 1, kept), rows switched off before
+    /// are switched back on, new roles are added.
+    /// </summary>
+    private async Task SetFolderRolesAsync(long folderId, IEnumerable<string> roles, OfficeUser user)
+    {
+        var wanted = roles.Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var rows = await _dbContext.OtherDocument_FolderRole.Where(r => r.OtherDocument_FolderID == folderId).ToListAsync();
+        foreach (var row in rows)
+            row.IsDisabled = wanted.Contains((row.UserRole ?? "").Trim(), StringComparer.OrdinalIgnoreCase) ? 0 : 1;
+        // One active row per role (an older duplicate stays switched off).
+        foreach (var dup in rows.Where(r => r.IsDisabled == 0).GroupBy(r => r.UserRole.Trim(), StringComparer.OrdinalIgnoreCase).SelectMany(g => g.Skip(1)))
+            dup.IsDisabled = 1;
+        var missing = wanted.Where(w => !rows.Any(r => string.Equals((r.UserRole ?? "").Trim(), w, StringComparison.OrdinalIgnoreCase))).ToList();
+        if (missing.Count > 0)
+        {
+            var first = await _db.NextIdAsync("OtherDocument_FolderRole", count: missing.Count);
+            var now = DateTime.UtcNow;
+            for (var i = 0; i < missing.Count; i++)
+                _dbContext.OtherDocument_FolderRole.Add(new OtherDocument_FolderRole
+                {
+                    OtherDocument_FolderRoleID = first + i,
+                    Origin = SqlDb.Office,
+                    VesselID = -1,
+                    OtherDocument_FolderID = folderId,
+                    UserRole = missing[i],
+                    CreatedBy = user.UserId,
+                    CreatedOn = now,
+                    IsDisabled = 0,
+                });
+        }
+        await _dbContext.SaveChangesAsync();
+    }
+
+    /// <summary>The roles an administrator chose, checked against the office roles (HQ_UserRoles); an error for an unknown one.</summary>
+    private async Task<(List<string>? Roles, string? Error)> CheckRolesAsync(List<string>? roles)
+    {
+        if (roles == null) return (null, null);
+        var chosen = roles.Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (chosen.Count == 0) return (chosen, null);
+        var known = await _generalContext.HqUserRoles.AsNoTracking()
+            .Where(r => r.UserRole != null && r.UserRole != "")
+            .Select(r => r.UserRole).Distinct().ToListAsync();
+        var unknown = chosen.FirstOrDefault(c => !known.Contains(c, StringComparer.OrdinalIgnoreCase));
+        if (unknown != null) return (null, $"\"{unknown}\" is not an office role.");
+        // Stored with the spelling of HQ_UserRoles.
+        return (chosen.Select(c => known.First(k => string.Equals(k, c, StringComparison.OrdinalIgnoreCase))).ToList(), null);
     }
 
     private async Task<List<FolderRow>> LoadFolderRowsAsync()
@@ -230,13 +332,27 @@ public class OtherDocumentService : IOtherDocumentService
             .ToDictionaryAsync(x => x.Key, x => x.Count);
         var vessels = await _generalContext.VVessels.AsNoTracking().Select(v => new { v.VesselID, v.VslName })
             .ToDictionaryAsync(v => v.VesselID, v => v.VslName);
-        return folders.Select(f => new FolderRow
+        var ownRoles = await FolderRolesAsync();
+        var rows = folders.Select(f => new FolderRow
         {
             OtherDocument_FolderID = f.OtherDocument_FolderID, Origin = f.Origin, VesselID = f.VesselID,
             VesselName = f.VesselID > 0 ? vessels.GetValueOrDefault(f.VesselID) : f.VesselID == -1 ? "All vessels" : "Office",
             ParentID = f.ParentID, FolderName = f.FolderName, CreatedBy = f.CreatedBy,
-            SortOrder = f.SortOrder, FileCount = fileCounts.GetValueOrDefault(f.OtherDocument_FolderID)
+            SortOrder = f.SortOrder, FileCount = fileCounts.GetValueOrDefault(f.OtherDocument_FolderID),
+            OwnRoles = ownRoles.GetValueOrDefault(f.OtherDocument_FolderID) ?? new List<string>(),
         }).ToList();
+
+        // The roles that apply: the folder's own, else the nearest parent's (a loop in ParentID stops the walk).
+        var byId = rows.ToDictionary(r => r.OtherDocument_FolderID);
+        foreach (var row in rows)
+        {
+            var seen = new HashSet<long>();
+            var at = row;
+            while (at.OwnRoles.Count == 0 && at.ParentID is long p && seen.Add(at.OtherDocument_FolderID) && byId.TryGetValue(p, out var parent))
+                at = parent;
+            row.Roles = at.OwnRoles;
+        }
+        return rows;
     }
 
     public async Task<(long? Id, string? Error)> SaveFolderAsync(long? folderId, SaveFolder request, OfficeUser user)
@@ -269,11 +385,45 @@ public class OtherDocumentService : IOtherDocumentService
             if (await NameTakenAsync(request.ParentId, name, current.VesselID, current.OtherDocument_FolderID))
                 return (null, "There is already a folder with this name here.");
 
+            // Roles: administrators only; a change by another user is refused (unchanged roles are fine).
+            List<string>? newRoles = null;
+            if (request.Roles != null && await FolderRolesInstalledAsync())
+            {
+                var (checkedRoles, roleError) = await CheckRolesAsync(request.Roles);
+                if (roleError != null) return (null, roleError);
+                var same = checkedRoles!.Count == current.OwnRoles.Count
+                           && checkedRoles.All(r => current.OwnRoles.Contains(r, StringComparer.OrdinalIgnoreCase));
+                if (!same)
+                {
+                    if (!IsAdmin(user)) return (null, "Only an administrator can change the roles of a folder.");
+                    newRoles = checkedRoles;
+                }
+            }
+
             var entity = await _dbContext.OtherDocument_Folder.FirstAsync(f => f.OtherDocument_FolderID == current.OtherDocument_FolderID);
             entity.FolderName = name;
             entity.ParentID = request.ParentId;
             await _dbContext.SaveChangesAsync();
+            if (newRoles != null) await SetFolderRolesAsync(current.OtherDocument_FolderID, newRoles, user);
             return (current.OtherDocument_FolderID, null);
+        }
+
+        // Roles of the new folder: chosen by an administrator; a top-level folder another user adds is given to that
+        // user's role; a sub-folder follows its parent.
+        List<string> roles = new();
+        var rolesInstalled = await FolderRolesInstalledAsync();
+        if (rolesInstalled)
+        {
+            if (IsAdmin(user))
+            {
+                var (checkedRoles, roleError) = await CheckRolesAsync(request.Roles);
+                if (roleError != null) return (null, roleError);
+                roles = checkedRoles ?? new List<string>();
+            }
+            else if (request.Roles is { Count: > 0 })
+                return (null, "Only an administrator can choose the roles of a folder.");
+            else if (parent == null && !string.IsNullOrWhiteSpace(user.Role))
+                roles = new List<string> { user.Role.Trim() };
         }
 
         int vesselId;
@@ -309,6 +459,7 @@ public class OtherDocumentService : IOtherDocumentService
             IsDeleted = 0,
         });
         await _dbContext.SaveChangesAsync();
+        if (roles.Count > 0) await SetFolderRolesAsync(id, roles, user);
         return (id, null);
     }
 
@@ -353,6 +504,9 @@ public class OtherDocumentService : IOtherDocumentService
         var entities = await _dbContext.OtherDocumentMaster.AsNoTracking()
             .Where(d => (d.IsDeleted == null || d.IsDeleted != 1) && (d.VesselID == vesselId || d.VesselID == -1))
             .ToListAsync();
+        var hidden = await HiddenFolderIdsAsync(user);
+        if (hidden.Count > 0)
+            entities = entities.Where(d => d.OtherDocument_FolderID == null || !hidden.Contains(d.OtherDocument_FolderID.Value)).ToList();
         var docs = await ProjectDocumentsAsync(entities, vesselId, orderByType: false);
         foreach (var d in docs)
             if (d.OtherDocument_FolderID != null && d.FolderName == null) d.OtherDocument_FolderID = null; // its folder was deleted
@@ -554,7 +708,7 @@ public class OtherDocumentService : IOtherDocumentService
         var doc = (await ProjectDocumentsAsync(await _dbContext.OtherDocumentMaster.AsNoTracking()
             .Where(d => d.OtherDocumentMasterID == documentId && (d.IsDeleted == null || d.IsDeleted != 1)).ToListAsync(), null, false)).FirstOrDefault();
         if (doc == null) return "Document not found.";
-        if (doc.OtherDocument_FolderID != null && await FolderAsync(doc.OtherDocument_FolderID.Value, user) is { CanEdit: false })
+        if (!await MayChangeDocumentsInAsync(doc.OtherDocument_FolderID, user))
             return "You cannot move documents out of its folder.";
         if (folderId != null)
         {
@@ -582,7 +736,7 @@ public class OtherDocumentService : IOtherDocumentService
             .Where(d => d.OtherDocumentMasterID == documentId && (d.IsDeleted == null || d.IsDeleted != 1)).ToListAsync(), null, false)).FirstOrDefault();
         if (doc == null) return "Document not found.";
         if (!doc.IsForOfficeOnly) return "Only documents added at the office can be deleted here.";
-        if (doc.OtherDocument_FolderID != null && await FolderAsync(doc.OtherDocument_FolderID.Value, user) is { CanEdit: false })
+        if (!await MayChangeDocumentsInAsync(doc.OtherDocument_FolderID, user))
             return "You cannot delete documents in this folder.";
         var now = DateTime.UtcNow;
         await _dbContext.OtherDocumentMaster.Where(d => d.OtherDocumentMasterID == documentId)

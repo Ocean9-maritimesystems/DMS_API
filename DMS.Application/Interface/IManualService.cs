@@ -18,6 +18,9 @@ public interface IManualService
 
     public Task<ManualCount_User?> GetUserManualCountAsync(string userID);
 
+    /// <summary>Released manuals and manuals waiting for approval at any step (filter buttons of the Manuals page).</summary>
+    public Task<(int Released, int PendingApproval)> GetManualStatusCountsAsync(string userID);
+
     public Task<ManualCount_Dashboard?> GetDashboardManualCountsAsync(string userID);
     
     public Task<CompareVersionDetailsDto> GetCompareVersionDetailsAsync(long dm_ManualID, long manualVersionIDToCompare);
