@@ -170,9 +170,26 @@ public class CIRGeneralQueries : ICIRGeneralQueries
         return result;
     }
 
+    /// <summary>Name and role of office users (HQ_Users), by user ID; IDs that are not office users are left out.</summary>
+    public async Task<Dictionary<string, (string Name, string Role)>> OfficeUsersAsync(IEnumerable<string> userIds)
+    {
+        var ids = userIds.Where(i => !string.IsNullOrWhiteSpace(i)).Select(i => i.Trim()).Distinct().ToList();
+        if (ids.Count == 0) return new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
+        var users = await _generalContext.HqUsers.AsNoTracking()
+            .Where(u => ids.Contains(u.UserId))
+            .Select(u => new { u.UserId, u.UserName, u.Role })
+            .ToListAsync();
+        return users.GroupBy(u => u.UserId.Trim(), StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => (g.First().UserName ?? g.Key, g.First().Role ?? ""), StringComparer.OrdinalIgnoreCase);
+    }
+
     public async Task AddToLog(long cir_MasterID, string activity, string remarks)
     {
         var cir_LogID = await _dbContext.NextIdAsync<CIR_Log>();
+        // The user ID, name and role are each kept in their own column (before, the ID went into UserName and the
+        // role was left empty).
+        var userId = _currentUser.UserId;
+        var office = (await OfficeUsersAsync(new[] { userId })).GetValueOrDefault(userId);
 
         var manualLog = new CIR_Log
         {
@@ -182,8 +199,9 @@ public class CIRGeneralQueries : ICIRGeneralQueries
             CIR_MasterID = cir_MasterID,
             Activity = activity,
             Remarks = remarks,
-            UserName = _currentUser.UserId,
-            UserRank = "",
+            UserId = userId,
+            UserName = string.IsNullOrWhiteSpace(office.Name) ? _currentUser.UserName : office.Name,
+            UserRank = office.Role ?? "",
             LogDate = DateTime.Now,
         };
 

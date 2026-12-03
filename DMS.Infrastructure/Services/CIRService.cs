@@ -369,10 +369,25 @@ public class CIRService : ICIRService
                                 Logdate = l.LogDate,
                                 UserId = l.UserId,
                                 UserName = l.UserName,
+                                UserRole = l.UserRank,
                                 Activity = l.Activity,
                                 Remarks = l.Remarks,
                             })
                             .ToListAsync();
+
+        // Older office rows kept the user ID in UserName and no role: show the ID as the ID, and the user's name and
+        // role from HQ_Users. Rows that already have them (and vessel rows) are left as they are.
+        foreach (var l in logs.Where(l => string.IsNullOrWhiteSpace(l.UserId) && !string.IsNullOrWhiteSpace(l.UserName)))
+            l.UserId = l.UserName;
+        var users = await _queries.OfficeUsersAsync(logs.Select(l => l.UserId ?? ""));
+        foreach (var l in logs)
+        {
+            if (string.IsNullOrWhiteSpace(l.UserId) || !users.TryGetValue(l.UserId.Trim(), out var u)) continue;
+            if (string.IsNullOrWhiteSpace(l.UserName) || string.Equals(l.UserName, l.UserId, StringComparison.OrdinalIgnoreCase))
+                l.UserName = u.Name;
+            if (string.IsNullOrWhiteSpace(l.UserRole))
+                l.UserRole = u.Role;
+        }
         return logs;
     }
 
